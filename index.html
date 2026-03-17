@@ -1,0 +1,283 @@
+<!DOCTYPE html>
+<html lang="bg">
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+    <title>Корабна Битка: Пълна Симулация</title>
+    <style>
+        body {
+            margin: 0;
+            padding: 0;
+            overflow: hidden;
+            background-color: #001219;
+            font-family: 'Segoe UI', sans-serif;
+            touch-action: none;
+        }
+
+        canvas {
+            display: block;
+            background-color: #005f73;
+            margin: 0 auto;
+        }
+
+        #ui {
+            position: absolute;
+            top: 20px;
+            width: 100%;
+            text-align: center;
+            color: #94d2bd;
+            pointer-events: none;
+            text-shadow: 2px 2px 4px rgba(0, 0, 0, 0.5);
+        }
+    </style>
+</head>
+
+<body>
+
+    <div id="ui">
+        <h2 id="status">Тактическо управление на флота</h2>
+    </div>
+    <canvas id="gameCanvas"></canvas>
+
+    <script>
+        const canvas = document.getElementById('gameCanvas');
+        const ctx = canvas.getContext('2d');
+
+        let width, height;
+        const shipW = 50;
+        const shipH = 24;
+        const shipsPerSide = 5;
+        const turnSpeed = 0.0025;
+        const moveSpeed = 0.6;
+        const steerLimit = 30 * (Math.PI / 180);
+
+        let ships = [];
+        let selectedShip = null;
+
+        class Ship {
+            constructor(x, y, team) {
+                this.x = x;
+                this.y = y;
+                this.team = team;
+                this.angle = (team === 'left') ? 0 : Math.PI;
+                this.targetAngle = this.angle;
+                this.color = (team === 'left') ? '#0a9396' : '#ae2012';
+                this.alive = true;
+                this.isSinking = false;
+                this.sinkAlpha = 1.0;
+
+                this.graceFrames = 0; // Кадри на имунитет след сблъсък на носове
+                this.isBlocked = false; // Дали е спрял заради съюзник
+
+                // Временни флагове за кадъра
+                this.nextSteer = false;
+                this.nextSink = false;
+                this.nextBlocked = false;
+            }
+
+            draw() {
+                if (!this.alive && this.sinkAlpha <= 0) return;
+
+                ctx.save();
+                ctx.translate(this.x, this.y);
+                ctx.rotate(this.angle);
+
+                if (this.isSinking) {
+                    this.sinkAlpha -= 0.007;
+                    ctx.globalAlpha = Math.max(0, this.sinkAlpha);
+                }
+
+                // Рисуване на корпуса
+                ctx.fillStyle = this.color;
+                if (selectedShip === this) {
+                    ctx.strokeStyle = "white";
+                    ctx.lineWidth = 3;
+                    ctx.strokeRect(-shipW / 2, -shipH / 2, shipW, shipH);
+                }
+                ctx.fillRect(-shipW / 2, -shipH / 2, shipW, shipH);
+
+                // Рисуване на носа
+                ctx.beginPath();
+                ctx.moveTo(shipW / 2, -shipH / 2);
+                ctx.lineTo(shipW / 2 + 18, 0);
+                ctx.lineTo(shipW / 2, shipH / 2);
+                ctx.fill();
+
+                ctx.restore();
+            }
+
+            update() {
+                if (!this.alive || this.isSinking) return;
+
+                // Намаляване на гратисния период
+                if (this.graceFrames > 0) this.graceFrames--;
+
+                // Плавно завиване
+                let diff = this.targetAngle - this.angle;
+                while (diff < -Math.PI) diff += Math.PI * 2;
+                while (diff > Math.PI) diff -= Math.PI * 2;
+
+                if (Math.abs(diff) > turnSpeed) {
+                    this.angle += Math.sign(diff) * turnSpeed;
+                } else {
+                    this.angle = this.targetAngle;
+                }
+
+                // Движение само ако не е блокиран
+                if (!this.isBlocked) {
+                    this.x += Math.cos(this.angle) * moveSpeed;
+                    this.y += Math.sin(this.angle) * moveSpeed;
+                }
+
+                // Screen Wrap
+                if (this.x < -100) this.x = width + 100;
+                if (this.x > width + 100) this.x = -100;
+                if (this.y < -100) this.y = height + 100;
+                if (this.y > height + 100) this.y = -100;
+            }
+
+            getTip() {
+                return {
+                    x: this.x + Math.cos(this.angle) * (shipW / 2 + 18),
+                    y: this.y + Math.sin(this.angle) * (shipW / 2 + 18)
+                };
+            }
+        }
+
+        function init() {
+            width = window.innerWidth;
+            height = window.innerHeight;
+            canvas.width = width;
+            canvas.height = height;
+
+            ships = [];
+            const spacing = height / (shipsPerSide + 1);
+            for (let i = 1; i <= shipsPerSide; i++) {
+                ships.push(new Ship(150, i * spacing, 'left'));
+                ships.push(new Ship(width - 150, i * spacing, 'right'));
+            }
+        }
+
+        function checkPhysics() {
+            // Стъпка 0: Нулиране на временните състояния
+            ships.forEach(s => {
+                s.nextSteer = false;
+                s.nextBlocked = false;
+                s.nextSink = false;
+            });
+
+            // Стъпка 1: Засичане (Detection)
+            for (let i = 0; i < ships.length; i++) {
+                let s1 = ships[i];
+                if (!s1.alive || s1.isSinking) continue;
+                let tip1 = s1.getTip();
+
+                for (let j = 0; j < ships.length; j++) {
+                    if (i === j) continue;
+                    let s2 = ships[j];
+                    if (!s2.alive || s2.isSinking) continue;
+                    let tip2 = s2.getTip();
+
+                    // 1. Проверка за допир на носовете
+                    let dTips = Math.sqrt((tip1.x - tip2.x) ** 2 + (tip1.y - tip2.y) ** 2);
+                    if (dTips < 20) {
+                        s1.nextSteer = true;
+                        s2.nextSteer = true;
+                        continue; // Ако носовете се докосват, игнорираме други колизии
+                    }
+
+                    // 2. Проверка за допир на нос към тяло
+                    let dx = tip1.x - s2.x;
+                    let dy = tip1.y - s2.y;
+                    let dToBody = Math.sqrt(dx * dx + dy * dy);
+
+                    if (dToBody < 22) {
+                        if (s1.team === s2.team) {
+                            // Свой отряд - спира и чака
+                            s1.nextBlocked = true;
+                        } else {
+                            // Враг - потъва само ако няма гратисен период
+                            if (s1.graceFrames === 0 && s2.graceFrames === 0) {
+                                s2.nextSink = true;
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Стъпка 2: Прилагане (Resolution) - СИНХРОННО
+            ships.forEach(s => {
+                if (s.nextSteer) {
+                    s.targetAngle = s.angle + 0.8; // Завиване за разминаване
+                    s.graceFrames = 60; // 1 секунда имунитет
+                    s.nextSink = false; // Не може да потъне в този момент
+                }
+
+                s.isBlocked = s.nextBlocked;
+
+                if (s.nextSink) {
+                    s.isSinking = true;
+                    s.alive = false;
+                }
+            });
+        }
+
+        function handleInput(tx, ty) {
+            let clicked = null;
+            for (let s of ships) {
+                if (s.alive && !s.isSinking) {
+                    let d = Math.sqrt((tx - s.x) ** 2 + (ty - s.y) ** 2);
+                    if (d < 45) { clicked = s; break; }
+                }
+            }
+
+            if (clicked) {
+                selectedShip = clicked;
+            } else if (selectedShip) {
+                let angleToPoint = Math.atan2(ty - selectedShip.y, tx - selectedShip.x);
+                let diff = angleToPoint - selectedShip.angle;
+
+                while (diff < -Math.PI) diff += Math.PI * 2;
+                while (diff > Math.PI) diff -= Math.PI * 2;
+
+                if (Math.abs(diff) > steerLimit) {
+                    diff = Math.sign(diff) * steerLimit;
+                }
+
+                selectedShip.targetAngle = selectedShip.angle + diff;
+                selectedShip = null;
+            }
+        }
+
+        canvas.addEventListener('mousedown', e => handleInput(e.clientX, e.clientY));
+        canvas.addEventListener('touchstart', e => {
+            e.preventDefault();
+            handleInput(e.touches[0].clientX, e.touches[0].clientY);
+        }, { passive: false });
+
+        function loop() {
+            ctx.clearRect(0, 0, width, height);
+
+            // Решетка за фон
+            ctx.strokeStyle = "rgba(148, 210, 189, 0.05)";
+            for (let x = 0; x < width; x += 100) { ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, height); ctx.stroke(); }
+            for (let y = 0; y < height; y += 100) { ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(width, y); ctx.stroke(); }
+
+            checkPhysics();
+
+            ships.forEach(s => {
+                s.update();
+                s.draw();
+            });
+
+            requestAnimationFrame(loop);
+        }
+
+        window.onresize = init;
+        init();
+        loop();
+    </script>
+</body>
+
+</html>
